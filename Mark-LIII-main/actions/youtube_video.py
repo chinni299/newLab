@@ -83,35 +83,73 @@ def _open_url(url: str) -> None:
     except Exception as e:
         print(f"[YouTube] ⚠️ open_url failed: {e}")
 
+def _focus_browser_window() -> None:
+    if not is_windows():
+        return
+    try:
+        import ctypes
+        user32 = ctypes.windll.user32
+        targets = ("youtube", "google chrome", "microsoft edge", "brave", "firefox", "opera")
+        found = None
+
+        @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+        def _cb(hwnd, _lp):
+            nonlocal found
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            ln = user32.GetWindowTextLengthW(hwnd)
+            if ln <= 0:
+                return True
+            buf = ctypes.create_unicode_buffer(ln + 1)
+            user32.GetWindowTextW(hwnd, buf, ln + 1)
+            tl = buf.value.lower()
+            if any(t in tl for t in targets):
+                found = hwnd
+                return False
+            return True
+
+        user32.EnumWindows(_cb, 0)
+        if found:
+            user32.ShowWindow(found, 9)
+            user32.SetForegroundWindow(found)
+    except Exception:
+        pass
+
+
 def _scrape_first_video_url(query: str) -> str | None:
-
-    if not _REQUESTS_OK:
-        return None
-
     search_url = (
         f"https://www.youtube.com/results"
         f"?search_query={quote_plus(query)}"
         f"&sp={_YT_VIDEO_FILTER}"
     )
 
+    if _REQUESTS_OK:
+        try:
+            r    = requests.get(search_url, headers=HEADERS, timeout=10)
+            html = r.text
+            video_ids = re.findall(r'"videoId":"([A-Za-z0-9_-]{11})"', html)
+            seen = set()
+            for vid in video_ids:
+                if vid in seen:
+                    continue
+                seen.add(vid)
+                if f'/shorts/{vid}' in html:
+                    continue
+                return f"https://www.youtube.com/watch?v={vid}"
+        except Exception as e:
+            print(f"[YouTube] ⚠️ scrape_first_video_url failed: {e}")
+
+    # Fallback via duckduckgo_search if YouTube direct scrape returns nothing
     try:
-        r    = requests.get(search_url, headers=HEADERS, timeout=10)
-        html = r.text
-
-        video_ids = re.findall(r'"videoId":"([A-Za-z0-9_-]{11})"', html)
-
-        seen = set()
-        for vid in video_ids:
-            if vid in seen:
-                continue
-            seen.add(vid)
-
-            if f'/shorts/{vid}' in html:
-                continue
-            return f"https://www.youtube.com/watch?v={vid}"
-
-    except Exception as e:
-        print(f"[YouTube] ⚠️ scrape_first_video_url failed: {e}")
+        from duckduckgo_search import DDGS
+        with DDGS() as ddgs:
+            for item in ddgs.text(f"site:youtube.com/watch {query}", max_results=5):
+                href = item.get("href", "")
+                vid = _extract_video_id(href)
+                if vid:
+                    return f"https://www.youtube.com/watch?v={vid}"
+    except Exception:
+        pass
 
     return None
 
@@ -286,9 +324,12 @@ def _handle_play(parameters: dict, player) -> str:
     ).strip()
 
     if url and _is_valid_youtube_url(url):
+        play_url = url if "autoplay=" in url else (url + ("&" if "?" in url else "?") + "autoplay=1")
         if player:
-            player.write_log(f"[YouTube] Opening: {url}")
-        _open_url(url)
+            player.write_log(f"[YouTube] Opening: {play_url}")
+        _open_url(play_url)
+        time.sleep(1.5)
+        _focus_browser_window()
         return f"Playing YouTube video: {url}"
 
     if not query:
@@ -302,8 +343,11 @@ def _handle_play(parameters: dict, player) -> str:
     video_url = _scrape_first_video_url(query)
 
     if video_url:
-        print(f"[YouTube] Opening: {video_url}")
-        _open_url(video_url)
+        play_url = video_url + "&autoplay=1"
+        print(f"[YouTube] Opening: {play_url}")
+        _open_url(play_url)
+        time.sleep(1.8)
+        _focus_browser_window()
         return f"Playing on YouTube: {query} ({video_url})"
 
     print("[YouTube] Scrape failed, opening filtered search page")

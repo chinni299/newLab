@@ -418,6 +418,7 @@ class JarvisLive:
         self._sys_monitor      = SystemMonitor()  # persistent cooldown state
         self._proactive        = ProactiveEngine()
         self._last_user_speech = time.monotonic()  # updated on every user utterance
+        self._last_spoke_end   = 0.0               # post-speech speaker-echo guard
         self._session_log: list[str] = []          # conversation turns for end-of-session summary
 
         self._enhanced_live = False  # use stable v1beta and always respond to every user utterance
@@ -650,11 +651,15 @@ class JarvisLive:
 
     def set_speaking(self, value: bool):
         with self._speaking_lock:
+            was_speaking = self._is_speaking
             self._is_speaking = value
         if value:
             self.ui.set_state("SPEAKING")
-        elif not self.ui.muted:
-            self.ui.set_state("LISTENING")
+        else:
+            if was_speaking:
+                self._last_spoke_end = time.monotonic()
+            if not self.ui.muted:
+                self.ui.set_state("LISTENING")
 
     def interrupt(self) -> None:
         """Stop JARVIS mid-speech: drain queued audio and open mic immediately."""
@@ -872,17 +877,22 @@ class JarvisLive:
 
             elif name == "shutdown_jarvis":
                 self.ui.write_log("SYS: Shutdown requested.")
+                result = "Closing Chinnu now."
                 async def _do_shutdown():
                     await self._save_session_summary()
                     if self.session:
                         try:
                             await self.session.send_client_content(
-                                turns={"role": "user", "parts": [{"text": "Say a brief natural goodbye to the user."}]},
+                                turns={"role": "user", "parts": [{"text": "Say a brief natural goodbye in Telugu."}]},
                                 turn_complete=True,
                             )
                         except Exception:
                             pass
-                    await asyncio.sleep(1.5)
+                    await asyncio.sleep(1.2)
+                    try:
+                        self.ui._win.close()
+                    except Exception:
+                        pass
                     import os as _os
                     _os._exit(0)
                 asyncio.create_task(_do_shutdown())
@@ -962,7 +972,8 @@ class JarvisLive:
                 return
             with self._speaking_lock:
                 jarvis_speaking = self._is_speaking
-            if not jarvis_speaking and not self.ui.muted and not self._phone_active:
+            echo_tail = (time.monotonic() - self._last_spoke_end) < 0.35
+            if not jarvis_speaking and not echo_tail and not self.ui.muted and not self._phone_active:
                 data = indata.tobytes()
                 def _enqueue():
                     if self.out_queue.full():
@@ -1064,6 +1075,12 @@ class JarvisLive:
                             if self._resume_handle is None:
                                 print(f"[{self._asst_name}] 🔗 Session resumption armed")
                             self._resume_handle = _sru.new_handle
+
+                    if getattr(response, "go_away", None) is not None:
+                        print(f"[{self._asst_name}] 🔄 Server GoAway received — refreshing session seamlessly")
+                        self.ui.write_log("SYS: Refreshing live session…")
+                        self._request_reconnect(keep_context=True)
+                        return
 
                     if response.data:
                         if self._interrupted:

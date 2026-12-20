@@ -85,10 +85,76 @@ def _top_processes(limit: int = 6) -> str:
     )
 
 
+_APP_KILL_ALIASES = {
+    "vscode": "code.exe",
+    "vs code": "code.exe",
+    "visual studio code": "code.exe",
+    "edge": "msedge.exe",
+    "microsoft edge": "msedge.exe",
+    "chrome": "chrome.exe",
+    "google chrome": "chrome.exe",
+    "brave": "brave.exe",
+    "firefox": "firefox.exe",
+    "notepad": "notepad.exe",
+    "calculator": "calculatorapp.exe",
+    "calc": "calculatorapp.exe",
+    "spotify": "spotify.exe",
+    "terminal": "windowsterminal.exe",
+    "paint": "mspaint.exe",
+    "word": "winword.exe",
+    "excel": "excel.exe",
+    "powerpoint": "powerpnt.exe",
+}
+
+
+def _close_youtube_tab() -> str | None:
+    """If a visible browser window has YouTube open, focus it and close that tab."""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        import pyautogui
+        user32 = ctypes.windll.user32
+        found = None
+
+        @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+        def _cb(hwnd, _lp):
+            nonlocal found
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            ln = user32.GetWindowTextLengthW(hwnd)
+            if ln <= 0:
+                return True
+            buf = ctypes.create_unicode_buffer(ln + 1)
+            user32.GetWindowTextW(hwnd, buf, ln + 1)
+            if "youtube" in buf.value.lower():
+                found = hwnd
+                return False
+            return True
+
+        user32.EnumWindows(_cb, 0)
+        if found:
+            user32.ShowWindow(found, 9)
+            user32.SetForegroundWindow(found)
+            time.sleep(0.25)
+            pyautogui.hotkey("ctrl", "w")
+            return "Closed the YouTube tab."
+    except Exception:
+        pass
+    return None
+
+
 def _kill_app(target: str) -> str:
     target_clean = (target or "").strip().lower()
     if not target_clean:
         return "Please tell me the app or process name to close."
+
+    if "youtube" in target_clean:
+        yt_res = _close_youtube_tab()
+        if yt_res:
+            return yt_res
+
+    target_clean = _APP_KILL_ALIASES.get(target_clean, target_clean)
     if target_clean in _PROTECTED_PROCS or target_clean.rstrip(".exe") in {p.rstrip(".exe") for p in _PROTECTED_PROCS}:
         return f"Refusing to terminate protected Windows system process '{target}'."
 

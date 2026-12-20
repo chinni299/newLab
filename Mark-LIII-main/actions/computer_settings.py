@@ -246,13 +246,38 @@ def brightness_down():
         except Exception as e:
             print(f"[Settings] Brightness down failed on Windows: {e}")
 
+def _switch_away_if_chinnu_focused() -> None:
+    """If Chinnu HUD is the active foreground window, Alt+Tab once before sending close hotkeys."""
+    if _OS != "Windows":
+        return
+    try:
+        import ctypes
+        user32 = ctypes.windll.user32
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return
+        ln = user32.GetWindowTextLengthW(hwnd)
+        if ln > 0:
+            buf = ctypes.create_unicode_buffer(ln + 1)
+            user32.GetWindowTextW(hwnd, buf, ln + 1)
+            if "chinnu" in buf.value.lower():
+                pyautogui.hotkey("alt", "tab")
+                time.sleep(0.35)
+    except Exception:
+        pass
+
+
 def close_app():
     if _OS == "Darwin": pyautogui.hotkey("command", "q")
-    else:               pyautogui.hotkey("alt", "f4")
+    else:
+        _switch_away_if_chinnu_focused()
+        pyautogui.hotkey("alt", "f4")
 
 def close_window():
     if _OS == "Darwin": pyautogui.hotkey("command", "w")
-    else:               pyautogui.hotkey("ctrl", "w")
+    else:
+        _switch_away_if_chinnu_focused()
+        pyautogui.hotkey("ctrl", "w")
 
 def full_screen():
     if _OS == "Darwin": pyautogui.hotkey("ctrl", "command", "f")
@@ -343,7 +368,9 @@ def refresh_page():
 
 def close_tab():
     if _OS == "Darwin": pyautogui.hotkey("command", "w")
-    else:               pyautogui.hotkey("ctrl", "w")
+    else:
+        _switch_away_if_chinnu_focused()
+        pyautogui.hotkey("ctrl", "w")
 
 def new_tab():
     if _OS == "Darwin": pyautogui.hotkey("command", "t")
@@ -871,6 +898,13 @@ def computer_settings(
     if action == "scroll_down":
         scroll_down(int(value or 500))
         return "Scrolled down."
+
+    if action in ("close_app", "close_window", "close_tab") and value:
+        try:
+            from actions.pc_doctor import _kill_app
+            return _kill_app(str(value))
+        except Exception:
+            pass
 
     func = ACTION_MAP.get(action)
     if not func:
