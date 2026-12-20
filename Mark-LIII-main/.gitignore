@@ -1,0 +1,46 @@
+# ── C.H.I.N.N.U OS — ignored secrets, runtime state, and build artifacts ─────
+
+# Secrets & environment
+.env
+.env.*
+!.env.example
+config/api_keys.json
+config/certs/
+config/whatsapp_web/
+**/token*.json
+**/client_secret*.json
+*credentials*.json
+
+# Personal runtime memory & logs
+memory/*.json
+memory/*.db
+log.txt
+*.log
+logs/
+downloads/
+screenshots/
+
+# Python build & cache
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.exe
+build/
+dist/
+*.egg-info/
+.eggs/
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# Editors & OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini
