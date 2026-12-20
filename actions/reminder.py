@@ -290,30 +290,62 @@ def reminder(
     player=None,
     session_memory=None,
 ) -> str:
+    from datetime import timedelta
 
-    date_str = parameters.get("date", "").strip()
-    time_str = parameters.get("time", "").strip()
-    message  = parameters.get("message", "Reminder").strip()
+    params = parameters or {}
+    date_str = (params.get("date") or "").strip()
+    time_str = (params.get("time") or "").strip()
+    delay_text = (params.get("delay_text") or "").strip()
+    delay_mins = params.get("delay_minutes")
+    message  = (params.get("message") or "Reminder").strip()
 
-    if not date_str or not time_str:
-        return "I need both a date and a time to set a reminder."
+    target_dt = None
+    if delay_mins is not None:
+        try:
+            target_dt = datetime.now() + timedelta(minutes=float(delay_mins))
+        except (TypeError, ValueError):
+            target_dt = None
+    elif delay_text:
+        try:
+            from core.proactive import parse_relative_reminder
+            parsed = parse_relative_reminder(delay_text)
+            if parsed:
+                secs, parsed_msg = parsed
+                target_dt = datetime.now() + timedelta(seconds=secs)
+                if message == "Reminder" and parsed_msg:
+                    message = parsed_msg
+        except Exception:
+            pass
 
-    try:
-        target_dt = datetime.strptime(f"{date_str} {time_str}", "%Y-%m-%d %H:%M")
-    except ValueError:
-        return "I couldn't parse that date or time. Please use YYYY-MM-DD and HH:MM."
+    if target_dt is None:
+        if not date_str or not time_str:
+            return "I need either delay_minutes / delay_text (like '10 nimishalu tarvata') or a date and time."
+        try:
+            target_dt = datetime.strptime(f"{date_str} {time_str}", "%Y-%m-%d %H:%M")
+        except ValueError:
+            return "I couldn't parse that date or time. Please use YYYY-MM-DD and HH:MM."
 
     if target_dt <= datetime.now():
         return "That time has already passed — I can't set a reminder in the past."
 
+    safe_msg = _sanitise(message)
+
+    # Register in Chinnu's spoken proactive reminder store (with repeat-once if unacknowledged)
+    try:
+        from core.proactive import add_proactive_reminder
+        add_proactive_reminder(safe_msg, target_dt.timestamp())
+    except Exception:
+        pass
+
+    date_str = target_dt.strftime("%Y-%m-%d")
+    time_str = target_dt.strftime("%H:%M")
     os_name    = _get_os()
-    safe_msg   = _sanitise(message)
-    task_name  = f"JARVISReminder_{target_dt.strftime('%Y%m%d_%H%M%S')}"
+    task_name  = f"ChinnuReminder_{target_dt.strftime('%Y%m%d_%H%M%S')}"
 
     try:
         script_path = _write_notify_script(task_name, safe_msg, os_name)
     except Exception as e:
-        return f"Could not prepare the reminder script: {e}"
+        return f"Spoken reminder saved, OS notification script skipped: {e}"
 
     try:
         if os_name == "windows":
@@ -322,46 +354,49 @@ def reminder(
             job_id = _schedule_mac(target_dt, task_name, script_path)
         else:
             job_id = _schedule_linux(target_dt, task_name, script_path)
-    except Exception as e:
+    except Exception:
         script_path.unlink(missing_ok=True)
-        print(f"[Reminder] ❌ Scheduling exception: {e}")
-        return "Something went wrong while scheduling the reminder."
-
-    if not job_id:
-        return "I couldn't register the reminder with the system scheduler."
+        job_id = "proactive-only"
 
     if player:
         player.write_log(f"[Reminder] ✅ {date_str} {time_str} — {safe_msg[:40]}")
 
     friendly_time = target_dt.strftime("%B %d at %I:%M %p")
-    return f"Reminder set for {friendly_time}."
+    return f"Reminder set for {friendly_time}: {safe_msg}."
 
 
 # ── Tool declaration (auto-discovered by core/action_loader.py) ──────────────
 TOOL = {
     "name": "reminder",
-    "description": "Sets a timed reminder using Task Scheduler.",
+    "description": (
+        "Sets a spoken and OS reminder. Supports either exact date+time OR relative phrasing "
+        "like '10 nimishalu tarvata gurthu chey' / delay_minutes."
+    ),
     "parameters": {
         "type": "OBJECT",
         "properties": {
             "date": {
                 "type": "STRING",
-                "description": "Date in YYYY-MM-DD format"
+                "description": "Optional date in YYYY-MM-DD format"
             },
             "time": {
                 "type": "STRING",
-                "description": "Time in HH:MM format (24h)"
+                "description": "Optional time in HH:MM format (24h)"
+            },
+            "delay_minutes": {
+                "type": "NUMBER",
+                "description": "Optional relative delay in minutes from now (e.g. 10)"
+            },
+            "delay_text": {
+                "type": "STRING",
+                "description": "Optional Telugu/English relative phrase like '10 nimishalu tarvata'"
             },
             "message": {
                 "type": "STRING",
                 "description": "Reminder message text"
             }
         },
-        "required": [
-            "date",
-            "time",
-            "message"
-        ]
+        "required": ["message"]
     },
     "handler": reminder,
 }

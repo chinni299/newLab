@@ -21,6 +21,7 @@ import re
 import subprocess
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Callable, Generator
 
@@ -226,6 +227,46 @@ def get_llm_settings() -> tuple[str, str]:
     return url, model
 
 
+def _build_local_time_block() -> str:
+    """Authoritative local system date/time/weekday/timezone block for local LLM calls."""
+    now = datetime.now().astimezone()
+    tz_name = now.tzname() or "Local"
+    offset = now.strftime("%z")
+    if len(offset) == 5:
+        offset = f"UTC{offset[:3]}:{offset[3:]}"
+    else:
+        offset = f"UTC{offset}" if offset else "UTC"
+    return (
+        "[CURRENT LOCAL DATE & TIME]\n"
+        f"Local system clock: {now.strftime('%A, %B %d, %Y — %I:%M:%S %p')} "
+        f"({now.strftime('%Y-%m-%d %H:%M:%S')}, {tz_name} {offset}).\n"
+        "Never guess the time or date. For any question about time, date, day, "
+        "or how long until something, call get_time."
+    )
+
+
+def _inject_time_context(messages: list[dict]) -> list[dict]:
+    """Return a copy of messages with fresh local system time in the system message."""
+    time_block = _build_local_time_block()
+    out = [dict(m) for m in (messages or [])]
+    for msg in out:
+        if msg.get("role") == "system":
+            content = str(msg.get("content") or "")
+            if "[CURRENT LOCAL DATE & TIME]" in content:
+                content = re.sub(
+                    r"\[CURRENT LOCAL DATE & TIME\][\s\S]*?(?=\n\n|$)",
+                    time_block,
+                    content,
+                    count=1,
+                )
+            else:
+                content = f"{time_block}\n\n{content}" if content else time_block
+            msg["content"] = content
+            return out
+    out.insert(0, {"role": "system", "content": time_block})
+    return out
+
+
 def call_llm(
     messages: list,
     tools:    list | None = None,
@@ -237,6 +278,7 @@ def call_llm(
     Returns:
         {"content": str, "tool_calls": list}
     """
+    messages   = _inject_time_context(messages)
     url, model = get_llm_settings()
     provider   = get_llm_provider()
 
@@ -346,6 +388,7 @@ def call_llm_text(
     if system:
         messages.append({"role": "system", "content": system})
     messages.append({"role": "user", "content": prompt})
+    messages = _inject_time_context(messages)
 
     payload = {"model": m, "messages": messages, "stream": False, "keep_alive": -1, "options": {"num_predict": 600}}
 
@@ -489,6 +532,7 @@ def call_llm_stream(
     messages: list,
     tools:    list | None = None,
     timeout:  int = 120,
+    player=None,
 ) -> Generator[dict, None, None]:
     """
     Streaming chat request.  Routes to Ollama or OpenAI-compatible backend.
@@ -500,6 +544,7 @@ def call_llm_stream(
     Sentences are split on [.!?] + whitespace so TTS can start immediately.
     Tool calls always appear in the final "done" event.
     """
+    messages = _inject_time_context(messages)
     provider = get_llm_provider()
     if provider == "openai":
         yield from _stream_openai(messages, tools, timeout)
@@ -558,6 +603,18 @@ def call_llm_stream(
                 if chunk.get("done"):
                     if buf.strip():
                         yield {"type": "sentence", "text": buf.strip()}
+
+                    if player is not None:
+                        _had_emo = any(
+                            (t.get("function", {}).get("name") or t.get("name")) == "set_emotion"
+                            for t in tool_calls if isinstance(t, dict)
+                        )
+                        if not _had_emo:
+                            try:
+                                from core.emotion_detect import apply_fallback_emotion
+                                apply_fallback_emotion(full_content.strip(), player)
+                            except Exception:
+                                pass
 
                     yield {
                         "type":       "done",

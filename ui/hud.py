@@ -19,7 +19,7 @@ else:
     _WIN_HIDE: dict = {}
 
 from PyQt6.QtCore import (
-    QEasingCurve, QMimeData, QObject, QParallelAnimationGroup, QPointF,
+    QEasingCurve, QEvent, QMimeData, QObject, QParallelAnimationGroup, QPointF,
     QPropertyAnimation, QRect, QRectF, QSize, Qt, QTimer, QUrl, pyqtSignal,
 )
 from PyQt6.QtGui import (
@@ -28,9 +28,9 @@ from PyQt6.QtGui import (
     QPen, QPixmap, QRadialGradient, QShortcut,
 )
 from PyQt6.QtWidgets import (
-    QApplication, QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
-    QMainWindow, QPushButton, QScrollArea, QSizePolicy, QSplitter,
-    QStackedWidget, QTextEdit, QVBoxLayout, QWidget, QProgressBar,
+    QApplication, QCheckBox, QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
+    QMainWindow, QMenu, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QSplitter,
+    QStackedWidget, QSystemTrayIcon, QTextEdit, QVBoxLayout, QWidget, QProgressBar,
 )
 
 # ── C.H.I.N.N.U OS release identifier ────────────────────────────────────────
@@ -42,11 +42,29 @@ APP_PROTOCOL = "C.H.I.N.N.U"
 def _base_dir() -> Path:
     if getattr(sys, "frozen", False):
         return Path(sys.executable).parent
-    return Path(__file__).resolve().parent
+    return Path(__file__).resolve().parent.parent
 
-BASE_DIR   = _base_dir()
-CONFIG_DIR = BASE_DIR / "config"
-API_FILE   = CONFIG_DIR / "api_keys.json"
+BASE_DIR     = _base_dir()
+CONFIG_DIR   = BASE_DIR / "config"
+API_FILE     = CONFIG_DIR / "api_keys.json"
+UI_PREFS_FILE = BASE_DIR / "memory" / "ui_prefs.json"
+
+
+def _read_ui_prefs() -> dict:
+    try:
+        return json.loads(UI_PREFS_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def _write_ui_prefs(updates: dict) -> None:
+    try:
+        data = _read_ui_prefs()
+        data.update(updates)
+        UI_PREFS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        UI_PREFS_FILE.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    except Exception:
+        pass
 
 
 def _read_full_config() -> dict:
@@ -419,9 +437,42 @@ class HudCanvas(QWidget):
         self._base_scale = 1.0    # slow "breathing" target; amp is added per-frame
         self._base_halo  = 55.0
 
+        from ui.face import ChinnuFace
+        _prefs = _read_ui_prefs()
+        self._use_face = bool(_prefs.get("face_mode", True))
+        self.face = ChinnuFace(base_color=C.PRI, parent=self)
+        self.face.set_low_power(bool(_prefs.get("low_power_face", False)))
+        self.face.setVisible(self._use_face and self._face_px is None)
+
         self._tmr = QTimer(self)
         self._tmr.timeout.connect(self._step)
-        self._tmr.start(16)
+        self._tmr.start(33)
+
+    def _position_face(self) -> None:
+        W, H = self.width(), self.height()
+        fw = min(W, H)
+        diam = max(140, int(fw * 0.56))
+        self.face.setGeometry(
+            int((W - diam) / 2),
+            int((H - diam) / 2),
+            diam,
+            diam,
+        )
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._position_face()
+
+    def set_face_mode(self, use_face: bool) -> None:
+        self._use_face = bool(use_face)
+        _write_ui_prefs({"face_mode": self._use_face})
+        self.face.setVisible(self._use_face and self._face_px is None)
+        self.update()
+
+    def set_low_power_face(self, low_power: bool) -> None:
+        _lp = bool(low_power)
+        _write_ui_prefs({"low_power_face": _lp})
+        self.face.set_low_power(_lp)
 
     def set_audio_level(self, level: float) -> None:
         """Thread-safe entry point for the audio threads. Stores the louder of
@@ -437,6 +488,10 @@ class HudCanvas(QWidget):
             lv = 1.0
         if lv > self._live_amp:
             self._live_amp = lv
+        try:
+            self.face.set_audio_level(lv)
+        except Exception:
+            pass
 
     def _load_face(self, path: str):
         try:
@@ -690,6 +745,8 @@ class HudCanvas(QWidget):
             scaled = self._face_cache
             p.drawPixmap(int(cx - scaled.width() / 2),
                          int(cy - scaled.height() / 2), scaled)
+        elif self._use_face:
+            pass  # ChinnuFace child widget renders cleanly inside the center ring
         else:
             orb_r = fw * 0.255 * self._scale
 
@@ -767,11 +824,14 @@ class HudCanvas(QWidget):
         elif self.state == "LISTENING":
             sym = "●" if self._blink else "○"
             txt, col = f"{sym}  LISTENING",  qcol(C.GREEN)
+        elif self.state == "SLEEPING":
+            sym = "☾" if self._blink else "○"
+            txt, col = f"{sym}  SLEEPING, SAY CHINNU", qcol(C.PRI)
         else:
             sym = "●" if self._blink else "○"
             txt, col = f"{sym}  {self.state}", qcol(C.PRI)
 
-        pill_w, pill_h = 176, 26
+        pill_w, pill_h = 236, 26
         pill_rect = QRectF(cx - pill_w / 2, sy, pill_w, pill_h)
         p.setBrush(QBrush(qcol(C.PANEL, 210)))
         p.setPen(QPen(QColor(col.red(), col.green(), col.blue(), 140), 1.2))
@@ -2929,6 +2989,155 @@ class RemoteKeyOverlay(QWidget):
         self.closed.emit()
 
 
+class SettingsOverlay(_HudOverlay):
+    """Settings panel for config/settings.json (startup, greeting, wake word, proactive)."""
+
+    _OW = 460
+    saved = pyqtSignal(dict)
+    forget_mood_requested = pyqtSignal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedWidth(self._OW)
+        from core.settings_manager import load_settings
+        cfg = load_settings()
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(18, 14, 18, 14)
+        lay.setSpacing(6)
+
+        hdr = QLabel("⚙  CHINNU OS SETTINGS")
+        hdr.setFont(QFont("Segoe UI", 11, QFont.Weight.Bold))
+        hdr.setStyleSheet(f"color: {C.PRI}; background: transparent;")
+        lay.addWidget(hdr)
+
+        sep = QFrame(); sep.setFrameShape(QFrame.Shape.HLine)
+        sep.setStyleSheet(f"color: {C.BORDER};")
+        lay.addWidget(sep)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFixedHeight(330)
+        scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        body_w = QWidget()
+        body_w.setStyleSheet("background: transparent;")
+        bl = QVBoxLayout(body_w)
+        bl.setSpacing(6)
+
+        _inp_css = f"QLineEdit, QSpinBox {{ background: {C.PANEL2}; color: {C.WHITE}; border: 1px solid {C.BORDER_B}; border-radius: 5px; padding: 3px 6px; }}"
+
+        row_u = QHBoxLayout()
+        row_u.addWidget(QLabel("Your Name:"))
+        self._user_in = QLineEdit(cfg.get("user_name", ""))
+        self._user_in.setStyleSheet(_inp_css)
+        row_u.addWidget(self._user_in, stretch=1)
+        bl.addLayout(row_u)
+
+        row_c = QHBoxLayout()
+        row_c.addWidget(QLabel("City (Weather):"))
+        self._city_in = QLineEdit(cfg.get("city", "Hyderabad"))
+        self._city_in.setStyleSheet(_inp_css)
+        row_c.addWidget(self._city_in, stretch=1)
+        bl.addLayout(row_c)
+
+        def _chk(label: str, val: bool) -> QCheckBox:
+            cb = QCheckBox(label)
+            cb.setChecked(bool(val))
+            cb.setStyleSheet(f"color: {C.TEXT}; background: transparent;")
+            bl.addWidget(cb)
+            return cb
+
+        st = cfg.get("startup", {})
+        gr = cfg.get("greeting", {})
+        wk = cfg.get("wake_word", {})
+        pr = cfg.get("proactive", {})
+
+        self._chk_fs   = _chk("Fullscreen on startup", st.get("fullscreen_on_startup", True))
+        self._chk_comp = _chk("Companion floating face after idle", st.get("companion_mode_enabled", True))
+        self._chk_gr   = _chk("Greeting on startup / resume", gr.get("enabled", True))
+        self._chk_wake = _chk("Wake word ('Chinnu' local gate)", wk.get("enabled", True))
+        self._chk_pro  = _chk("Proactive Chinnu scheduler", pr.get("enabled", True))
+        self._chk_br   = _chk("  Morning briefing", pr.get("morning_briefing", True))
+        self._chk_rem  = _chk("  Spoken reminders", pr.get("reminders", True))
+        self._chk_wb   = _chk("  Wellbeing nudges (break/water/battery)", pr.get("wellbeing_nudges", True))
+        self._chk_mood = _chk("  Mood memory", pr.get("mood_memory", True))
+        self._chk_eve  = _chk("  Evening summary", pr.get("evening_summary", True))
+
+        row_away = QHBoxLayout()
+        row_away.addWidget(QLabel("Min away before re-greet (min):"))
+        self._away_spin = QSpinBox()
+        self._away_spin.setRange(5, 240)
+        self._away_spin.setValue(int(gr.get("min_away_minutes", 30)))
+        self._away_spin.setStyleSheet(_inp_css)
+        row_away.addWidget(self._away_spin)
+        bl.addLayout(row_away)
+
+        row_sil = QHBoxLayout()
+        row_sil.addWidget(QLabel("Sleep after silence (sec):"))
+        self._sil_spin = QSpinBox()
+        self._sil_spin.setRange(10, 300)
+        self._sil_spin.setValue(int(wk.get("silence_sleep_seconds", 20)))
+        self._sil_spin.setStyleSheet(_inp_css)
+        row_sil.addWidget(self._sil_spin)
+        bl.addLayout(row_sil)
+
+        forget_btn = QPushButton("🗑  FORGET MOOD & GREETER HISTORY")
+        forget_btn.setFixedHeight(28)
+        forget_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        forget_btn.setStyleSheet(
+            f"QPushButton {{ background: #1d060e; color: {C.RED}; border: 1px solid {C.RED}; border-radius: 6px; }}"
+            f"QPushButton:hover {{ background: #2d0a16; }}"
+        )
+        forget_btn.clicked.connect(self.forget_mood_requested.emit)
+        bl.addWidget(forget_btn)
+
+        scroll.setWidget(body_w)
+        lay.addWidget(scroll)
+
+        btn_row = QHBoxLayout()
+        save_b = QPushButton("SAVE")
+        save_b.setFixedHeight(30)
+        save_b.setStyleSheet(f"background: {C.PRI_GHO}; color: {C.PRI}; border: 1px solid {C.PRI}; border-radius: 6px;")
+        save_b.clicked.connect(self._save)
+        cancel_b = QPushButton("CLOSE")
+        cancel_b.setFixedHeight(30)
+        cancel_b.setStyleSheet(f"background: {C.PANEL}; color: {C.TEXT_MED}; border: 1px solid {C.BORDER_B}; border-radius: 6px;")
+        cancel_b.clicked.connect(self.hide)
+        btn_row.addWidget(save_b)
+        btn_row.addWidget(cancel_b)
+        lay.addLayout(btn_row)
+
+    def _save(self) -> None:
+        from core.settings_manager import update_settings
+        patch = {
+            "user_name": self._user_in.text().strip(),
+            "city": self._city_in.text().strip() or "Hyderabad",
+            "startup": {
+                "fullscreen_on_startup": self._chk_fs.isChecked(),
+                "companion_mode_enabled": self._chk_comp.isChecked(),
+            },
+            "greeting": {
+                "enabled": self._chk_gr.isChecked(),
+                "min_away_minutes": self._away_spin.value(),
+            },
+            "wake_word": {
+                "enabled": self._chk_wake.isChecked(),
+                "silence_sleep_seconds": self._sil_spin.value(),
+            },
+            "proactive": {
+                "enabled": self._chk_pro.isChecked(),
+                "morning_briefing": self._chk_br.isChecked(),
+                "reminders": self._chk_rem.isChecked(),
+                "wellbeing_nudges": self._chk_wb.isChecked(),
+                "mood_memory": self._chk_mood.isChecked(),
+                "evening_summary": self._chk_eve.isChecked(),
+            },
+        }
+        new_cfg = update_settings(patch)
+        self.saved.emit(new_cfg)
+        self.hide()
+
+
 class MainWindow(QMainWindow):
     _log_sig        = pyqtSignal(str)
     _state_sig      = pyqtSignal(str)
@@ -2941,6 +3150,11 @@ class MainWindow(QMainWindow):
     _confirm_sig    = pyqtSignal(str, str)   # (title, detail) — irreversible-action gate
     _confirm_hide_sig = pyqtSignal()
     _wake_dl_sig    = pyqtSignal(bool, str)  # wake-word install finished (ok, message)
+    _emotion_sig    = pyqtSignal(str, float, float)  # (name, intensity, hold_seconds)
+    _wake_face_sig  = pyqtSignal()
+    _micro_sig      = pyqtSignal(str)
+    _companion_sig  = pyqtSignal(bool)  # True -> shrink to floating, False -> expand HUD
+    _fullscreen_sig = pyqtSignal()
 
     def __init__(self, face_path: str):
         super().__init__()
@@ -2957,7 +3171,7 @@ class MainWindow(QMainWindow):
             apply_ui_accent(_ui_color)
 
         self.setWindowTitle(f"{_display} — {APP_VERSION}")
-        _chinnu_ico = Path(__file__).resolve().parent / "config" / "chinnu.ico"
+        _chinnu_ico = BASE_DIR / "config" / "chinnu.ico"
         if not _chinnu_ico.exists():
             self._build_chinnu_icon(_chinnu_ico)
         if _chinnu_ico.exists():
@@ -3106,7 +3320,24 @@ class MainWindow(QMainWindow):
         self._cam_frame_sig.connect(self._on_cam_frame)
         self._clipboard_sig.connect(self._show_clipboard_panel)
         self._wake_dl_sig.connect(self._on_wake_install_done)
+        self._emotion_sig.connect(self._apply_emotion)
+        self._wake_face_sig.connect(self._apply_wake_face)
+        self._micro_sig.connect(lambda k: self.hud.face.trigger_micro_expression(k))
+        self._companion_sig.connect(self._set_companion_mode)
+        self._fullscreen_sig.connect(lambda: self.showFullScreen() if not self.isFullScreen() else None)
+        self._emo_cycle_idx = 0
+        self.on_forget_mood = None
+        self.on_settings_saved = None
+        self.on_exit_app = None
         self._cam_stop = threading.Event()
+
+        from ui.floating import FloatingFaceWidget
+        self._floating = FloatingFaceWidget(base_color=C.PRI)
+        self._floating.expand_requested.connect(lambda: self._set_companion_mode(False))
+        self._floating.toggle_mic_requested.connect(self._toggle_mute)
+        self._floating.toggle_wake_requested.connect(self._tap_wake_manual)
+        self._floating.exit_requested.connect(self._exit_from_tray)
+        self._setup_tray(_chinnu_ico)
 
         # Camera preview overlay (child of central widget, positioned in resizeEvent)
         self._cam_preview = _CameraPreview(self.centralWidget())
@@ -3123,10 +3354,108 @@ class MainWindow(QMainWindow):
 
         sc_mute = QShortcut(QKeySequence("F4"), self)
         sc_mute.activated.connect(self._toggle_mute)
+        sc_mute2 = QShortcut(QKeySequence("Ctrl+Shift+M"), self)
+        sc_mute2.activated.connect(self._toggle_mute)
         sc_full = QShortcut(QKeySequence("F11"), self)
         sc_full.activated.connect(self._toggle_fullscreen)
         sc_intr = QShortcut(QKeySequence("Escape"), self)
         sc_intr.activated.connect(self._do_interrupt)
+        sc_emo  = QShortcut(QKeySequence("Ctrl+Shift+E"), self)
+        sc_emo.activated.connect(self._cycle_debug_emotion)
+
+    def _setup_tray(self, ico_path: Path) -> None:
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            self._tray = None
+            return
+        tray = QSystemTrayIcon(self)
+        if ico_path.exists():
+            tray.setIcon(QIcon(str(ico_path)))
+        tray.setToolTip("C.H.I.N.N.U OS")
+        menu = QMenu(self)
+        menu.addAction("Show / Expand HUD", lambda: self._set_companion_mode(False))
+        menu.addAction("Floating Companion Mode", lambda: self._set_companion_mode(True))
+        menu.addAction("Wake / Sleep", self._tap_wake_manual)
+        menu.addAction("Toggle Mic  [Ctrl+Shift+M]", self._toggle_mute)
+        menu.addAction("Settings", self._open_app_settings)
+        menu.addSeparator()
+        menu.addAction("Exit C.H.I.N.N.U OS", self._exit_from_tray)
+        tray.setContextMenu(menu)
+        tray.activated.connect(
+            lambda reason: self._set_companion_mode(False)
+            if reason == QSystemTrayIcon.ActivationReason.Trigger else None
+        )
+        tray.show()
+        self._tray = tray
+
+    def _exit_from_tray(self) -> None:
+        try:
+            self._floating.close()
+        except Exception:
+            pass
+        if self.on_exit_app:
+            try:
+                self.on_exit_app()
+            except Exception:
+                pass
+        QApplication.quit()
+
+    def _apply_emotion(self, name: str, intensity: float, hold: float) -> None:
+        self.hud.face.set_emotion(name, intensity, hold)
+        self._floating.face.set_emotion(name, intensity, hold)
+
+    def _apply_wake_face(self) -> None:
+        self.hud.face.wake_up()
+        self._floating.face.wake_up()
+
+    def _set_companion_mode(self, compact: bool) -> None:
+        if compact:
+            self.hide()
+            self._floating.set_status_text(self.hud.state, self._muted)
+            self._floating.show()
+            self._floating.raise_()
+        else:
+            self._floating.hide()
+            self.show()
+            if self.isMinimized():
+                self.showNormal()
+            self.raise_()
+            self.activateWindow()
+
+    def _open_app_settings(self) -> None:
+        cw = self.centralWidget()
+        ov = SettingsOverlay(parent=cw)
+        ov.forget_mood_requested.connect(self._on_forget_mood_clicked)
+        ov.saved.connect(self._on_settings_saved)
+        self._centre_overlay(ov)
+        self._settings_overlay = ov
+
+    def _on_forget_mood_clicked(self) -> None:
+        if self.on_forget_mood:
+            try:
+                self.on_forget_mood()
+            except Exception:
+                pass
+        self._log.append_log("SYS: Mood and greeter memory cleared.")
+
+    def _on_settings_saved(self, new_cfg: dict) -> None:
+        self._log.append_log("SYS: Settings saved to config/settings.json.")
+        if self.on_settings_saved:
+            try:
+                self.on_settings_saved(new_cfg)
+            except Exception:
+                pass
+
+    def changeEvent(self, event) -> None:
+        if event.type() == QEvent.Type.WindowStateChange and hasattr(self, "hud"):
+            self.hud.face.set_paused(self.isMinimized())
+        super().changeEvent(event)
+
+    def _cycle_debug_emotion(self) -> None:
+        from ui.face import CANONICAL_EMOTIONS
+        emo = CANONICAL_EMOTIONS[self._emo_cycle_idx % len(CANONICAL_EMOTIONS)]
+        self._emo_cycle_idx += 1
+        self.hud.face.set_emotion(emo, 1.0, 5.0)
+        self._log.append_log(f"SYS: Face emotion → {emo}")
 
     def _show_camera_frame(self, img_bytes: bytes):
         """Slot — display camera preview overlay (main thread)."""
@@ -3406,12 +3735,12 @@ class MainWindow(QMainWindow):
         Never opens a terminal, console, or PowerShell window on any platform.
         """
         import stat as _stat
-        script  = Path(__file__).resolve().parent / "main.py"
+        script  = BASE_DIR / "main.py"
         python  = Path(sys.executable)
         desktop = self._get_desktop_dir()
 
         # Chinnu icon (.ico)
-        ico_path = Path(__file__).resolve().parent / "config" / "chinnu.ico"
+        ico_path = BASE_DIR / "config" / "chinnu.ico"
         if not ico_path.exists():
             self._build_chinnu_icon(ico_path)
 
@@ -4000,6 +4329,50 @@ class MainWindow(QMainWindow):
         settings_btn.clicked.connect(self._open_plugin_settings)
         lay.addWidget(settings_btn)
 
+        app_set_btn = QPushButton("⚙  CHINNU OS SETTINGS")
+        app_set_btn.setFixedHeight(26)
+        app_set_btn.setFont(QFont("Courier New", 7))
+        app_set_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        app_set_btn.setStyleSheet(_BTN_STYLE_PRI)
+        app_set_btn.clicked.connect(self._open_app_settings)
+        lay.addWidget(app_set_btn)
+
+        comp_btn = QPushButton("🗕  COMPANION MODE")
+        comp_btn.setFixedHeight(26)
+        comp_btn.setFont(QFont("Courier New", 7))
+        comp_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        comp_btn.setStyleSheet(_BTN_STYLE_DIM)
+        comp_btn.clicked.connect(lambda: (self._toggle_drawer(False), self._set_companion_mode(True)))
+        lay.addWidget(comp_btn)
+
+        self._face_mode_btn = QPushButton()
+        self._face_mode_btn.setFixedHeight(26)
+        self._face_mode_btn.setFont(QFont("Courier New", 7))
+        self._face_mode_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        def _refresh_face_btns():
+            is_face = self.hud._use_face
+            is_lp   = self.hud.face.is_low_power()
+            self._face_mode_btn.setText(f"😊  DISPLAY: {'FACE' if is_face else 'ORB'}")
+            self._face_mode_btn.setStyleSheet(_BTN_STYLE_PRI if is_face else _BTN_STYLE_DIM)
+            self._low_power_btn.setText(f"🔋  LOW-POWER FACE: {'ON' if is_lp else 'OFF'}")
+            self._low_power_btn.setStyleSheet(_BTN_STYLE_PRI if is_lp else _BTN_STYLE_DIM)
+        def _toggle_face_mode():
+            self.hud.set_face_mode(not self.hud._use_face)
+            _refresh_face_btns()
+        def _toggle_low_power():
+            self.hud.set_low_power_face(not self.hud.face.is_low_power())
+            _refresh_face_btns()
+        self._face_mode_btn.clicked.connect(_toggle_face_mode)
+        lay.addWidget(self._face_mode_btn)
+
+        self._low_power_btn = QPushButton()
+        self._low_power_btn.setFixedHeight(26)
+        self._low_power_btn.setFont(QFont("Courier New", 7))
+        self._low_power_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._low_power_btn.clicked.connect(_toggle_low_power)
+        lay.addWidget(self._low_power_btn)
+        _refresh_face_btns()
+
         w.adjustSize()
         return w
 
@@ -4313,7 +4686,7 @@ class MainWindow(QMainWindow):
     def _toggle_autostart(self):
         currently_on = self._check_autostart()
         try:
-            script = str(Path(__file__).resolve().parent / "main.py")
+            script = str(BASE_DIR / "main.py")
             if _OS == "Windows":
                 import winreg
                 reg = winreg.OpenKey(winreg.HKEY_CURRENT_USER,
@@ -4545,6 +4918,9 @@ class MainWindow(QMainWindow):
         old = current_palette()
         if apply_ui_accent(hex_color):
             retheme_all_widgets(old, current_palette())
+            if hasattr(self, "hud"):
+                self.hud.face.set_base_color(C.PRI)
+                self._floating.face.set_base_color(C.PRI)
 
     def _apply_name_update(self, name: str, user_name: str, ui_color: str = "",
                            voice: str = ""):
@@ -4567,6 +4943,9 @@ class MainWindow(QMainWindow):
                 # Live-paint the whole interface (panels, buttons, borders, HUD)
                 retheme_all_widgets(old, current_palette())
                 color_changed = old["PRI"] != C.PRI
+                if hasattr(self, "hud"):
+                    self.hud.face.set_base_color(C.PRI)
+                    self._floating.face.set_base_color(C.PRI)
 
         # Voice change → persist and, if it actually changed, rebuild the Live
         # session so the new voice takes effect (it's fixed at connect time).
@@ -4769,6 +5148,11 @@ class MainWindow(QMainWindow):
     def _apply_state(self, state: str):
         self.hud.state    = state
         self.hud.speaking = (state == "SPEAKING")
+        try:
+            self.hud.face.set_app_state(state)
+            self._floating.set_status_text(state, self._muted)
+        except Exception:
+            pass
 
     def _check_config(self) -> bool:
         from memory.config_manager import get_gemini_key
@@ -4829,7 +5213,7 @@ class JarvisUI:
     def __init__(self, face_path: str, size=None):
         self._app = QApplication.instance() or QApplication(sys.argv)
         self._app.setStyle("Fusion")
-        _ico = Path(__file__).resolve().parent / "config" / "chinnu.ico"
+        _ico = BASE_DIR / "config" / "chinnu.ico"
         if _ico.exists():
             self._app.setWindowIcon(QIcon(str(_ico)))
         self._win = MainWindow(face_path)
@@ -4944,6 +5328,7 @@ class JarvisUI:
         GIL, so no signal/lock is needed for this cosmetic value."""
         try:
             self._win.hud.set_audio_level(level)
+            self._win._floating.face.set_audio_level(level)
         except Exception:
             pass
 
@@ -4987,6 +5372,69 @@ class JarvisUI:
 
     def start_speaking(self):
         self.set_state("SPEAKING")
+
+    def set_emotion(self, name: str, intensity: float = 1.0, hold_seconds: float = 4.0) -> None:
+        """Thread-safe: set ChinnuFace emotion from any thread via Qt signal."""
+        try:
+            self._win._emotion_sig.emit(str(name), float(intensity), float(hold_seconds))
+        except Exception:
+            pass
+
+    def wake_face(self) -> None:
+        """Thread-safe: wake ChinnuFace from idle sleep on user activity."""
+        try:
+            self._win._wake_face_sig.emit()
+        except Exception:
+            pass
+
+    def trigger_micro_expression(self, kind: str = "smile") -> None:
+        """Thread-safe: flicker a quick micro-expression."""
+        try:
+            self._win._micro_sig.emit(str(kind))
+        except Exception:
+            pass
+
+    def enter_companion_mode(self) -> None:
+        try:
+            self._win._companion_sig.emit(True)
+        except Exception:
+            pass
+
+    def expand_from_companion(self) -> None:
+        try:
+            self._win._companion_sig.emit(False)
+        except Exception:
+            pass
+
+    def show_fullscreen(self) -> None:
+        try:
+            self._win._fullscreen_sig.emit()
+        except Exception:
+            pass
+
+    @property
+    def on_forget_mood(self):
+        return self._win.on_forget_mood
+
+    @on_forget_mood.setter
+    def on_forget_mood(self, cb):
+        self._win.on_forget_mood = cb
+
+    @property
+    def on_settings_saved(self):
+        return self._win.on_settings_saved
+
+    @on_settings_saved.setter
+    def on_settings_saved(self, cb):
+        self._win.on_settings_saved = cb
+
+    @property
+    def on_exit_app(self):
+        return self._win.on_exit_app
+
+    @on_exit_app.setter
+    def on_exit_app(self, cb):
+        self._win.on_exit_app = cb
 
     def stop_speaking(self):
         if not self.muted:

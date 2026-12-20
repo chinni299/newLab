@@ -44,9 +44,13 @@ def weather_action(
     when = parameters.get("time", "today")
 
     if not city or not isinstance(city, str) or not city.strip():
-        msg = "Please provide a city name for the weather report."
-        _log(msg, player)
-        return msg
+        try:
+            from core.settings_manager import load_settings
+            city = (load_settings().get("city") or "").strip()
+        except Exception:
+            city = ""
+        if not city:
+            city = "Hyderabad"
 
     city = city.strip()
     when = (when or "today").strip()
@@ -87,20 +91,20 @@ def _log(message: str, player=None) -> None:
 
 TOOL = {
     "name": "weather_report",
-    "description": "Fetches live weather temperature, humidity, wind, and conditions for any city.",
+    "description": "Fetches live weather temperature, humidity, wind, and conditions for any city (defaults to the user's configured home city if city is omitted).",
     "parameters": {
         "type": "OBJECT",
         "properties": {
             "city": {
                 "type": "STRING",
-                "description": "City name (e.g., Hyderabad, Vijayawada, Bengaluru)"
+                "description": "City name (e.g., Hyderabad, Vijayawada, Bengaluru). Optional — defaults to user's configured city."
             },
             "time": {
                 "type": "STRING",
                 "description": "Optional timeframe such as today or tomorrow"
             }
         },
-        "required": ["city"]
+        "required": []
     },
     "handler": weather_action,
 }

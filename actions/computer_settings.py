@@ -60,9 +60,22 @@ def _get_macos_wifi_interface() -> str:
         pass
     return "en0" 
 
+def _win_media_vk(vk_code: int, presses: int = 1) -> None:
+    import ctypes
+    user32 = ctypes.windll.user32
+    KEYEVENTF_KEYUP = 0x0002
+    for _ in range(presses):
+        user32.keybd_event(vk_code, 0, 0, 0)
+        user32.keybd_event(vk_code, 0, KEYEVENTF_KEYUP, 0)
+
+
 def volume_up():
     if _OS == "Windows":
-        for _ in range(5): pyautogui.press("volumeup")
+        cur = volume_get()
+        if cur is not None:
+            volume_set(min(100, cur + 10))
+            return
+        _win_media_vk(0xAF, presses=5)  # VK_VOLUME_UP
     elif _OS == "Darwin":
         subprocess.run(["osascript", "-e",
             "set volume output volume (output volume of (get volume settings) + 10)"],
@@ -73,7 +86,11 @@ def volume_up():
 
 def volume_down():
     if _OS == "Windows":
-        for _ in range(5): pyautogui.press("volumedown")
+        cur = volume_get()
+        if cur is not None:
+            volume_set(max(0, cur - 10))
+            return
+        _win_media_vk(0xAE, presses=5)  # VK_VOLUME_DOWN
     elif _OS == "Darwin":
         subprocess.run(["osascript", "-e",
             "set volume output volume (output volume of (get volume settings) - 10)"],
@@ -84,7 +101,17 @@ def volume_down():
 
 def volume_mute():
     if _OS == "Windows":
-        pyautogui.press("volumemute")
+        try:
+            from ctypes import cast, POINTER
+            from comtypes import CLSCTX_ALL
+            from pycaw.pycaw import AudioUtilities, IAudioEndpointVolume
+            devices   = AudioUtilities.GetSpeakers()
+            interface = devices.Activate(IAudioEndpointVolume._iid_, CLSCTX_ALL, None)
+            vol       = cast(interface, POINTER(IAudioEndpointVolume))
+            vol.SetMute(0 if vol.GetMute() else 1, None)
+            return
+        except Exception:
+            _win_media_vk(0xAD, presses=1)  # VK_VOLUME_MUTE
     elif _OS == "Darwin":
         subprocess.run(["osascript", "-e", "set volume with output muted"],
             capture_output=True)
@@ -488,7 +515,9 @@ def take_screenshot():
 
 def lock_screen():
     if _OS == "Windows":
-        pyautogui.hotkey("win", "l")
+        import ctypes
+        if not ctypes.windll.user32.LockWorkStation():
+            raise RuntimeError("LockWorkStation() failed on Windows")
     elif _OS == "Darwin":
         subprocess.run(["pmset", "displaysleepnow"], capture_output=True)
     else:

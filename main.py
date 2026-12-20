@@ -54,6 +54,7 @@ for _stream in (_sys.stdout, _sys.stderr):
         pass
 
 import asyncio
+from collections import deque
 import re
 import threading
 import time
@@ -96,13 +97,30 @@ from core                      import undo as undo_stack
 from core                      import confirm as confirm_gate
 from core                      import audio_devices
 from core.action_loader        import discover_actions
+from core.settings_manager     import load_settings, update_settings, get_effective_user_name
+from core.single_instance      import SingleInstanceGuard
+from core                      import greeter as chinnu_greeter
+from core.proactive            import (
+    ProactiveScheduler, ProactiveMessage,
+    acknowledge_active_reminders, append_audit_log,
+    forget_all_mood_memory, record_mood_observation,
+)
 from core.wake_word            import (
     WakeWordDetector, is_ready as wake_is_ready, install_and_download as wake_install,
+    matches_wake_phrase, is_sleep_command, play_wake_chime,
 )
 
 # How long the assistant stays awake with no user speech before it auto-sleeps
 # again (wake-word mode only).
-WAKE_SLEEP_TIMEOUT = 120.0   # seconds (2 minutes)
+WAKE_SLEEP_TIMEOUT = 20.0   # seconds
+
+
+def _write_chinnu_log(line: str) -> None:
+    try:
+        with open(BASE_DIR / "log.txt", "a", encoding="utf-8") as _lf:
+            _lf.write(f"[{datetime.now().isoformat(timespec='seconds')}] {line}\n")
+    except Exception:
+        pass
 
 def get_base_dir():
     if getattr(sys, "frozen", False):
@@ -138,6 +156,24 @@ def _pcm_level(samples) -> float:
     if rms <= _LEVEL_FLOOR:
         return 0.0
     return min(1.0, (rms - _LEVEL_FLOOR) / (_LEVEL_FULL - _LEVEL_FLOOR))
+
+
+def _boost_quiet_pcm(samples) -> bytes:
+    """Return int16 PCM bytes, gently boosting quiet voice chunks without
+    amplifying room silence or clipping loud speech."""
+    arr = np.asarray(samples, dtype=np.int16)
+    if arr.size == 0:
+        return b""
+    f = arr.astype(np.float32)
+    rms = float(np.sqrt(np.mean(f * f)))
+    if rms < 140.0:
+        return arr.tobytes()
+    peak = float(np.max(np.abs(f)))
+    if 0.0 < peak < 4500.0:
+        gain = min(2.2, 5000.0 / peak)
+        boosted = np.clip(f * gain, -32768.0, 32767.0).astype(np.int16)
+        return boosted.tobytes()
+    return arr.tobytes()
 
 
 def _get_api_key() -> str:
@@ -372,6 +408,18 @@ def _keep_context_of(exc: BaseException) -> bool:
     return True
 
 
+class _SleepSignal(Exception):
+    """Raised inside the active Gemini TaskGroup when returning to local idle sleep."""
+
+
+def _is_sleep_signal(exc: BaseException) -> bool:
+    if isinstance(exc, _SleepSignal):
+        return True
+    if isinstance(exc, BaseExceptionGroup):
+        return any(_is_sleep_signal(sub) for sub in exc.exceptions)
+    return False
+
+
 class JarvisLive:
     def __init__(self, ui: JarvisUI):
         self.ui             = ui
@@ -396,6 +444,10 @@ class JarvisLive:
         self.ui.on_audio_device_change = self._on_audio_device_change
         self._reconnect_event: asyncio.Event | None = None
         self._reconnect_keep = True   # False → next rebuild drops the resumption handle
+        self._wake_event: asyncio.Event | None = None
+        self._sleep_event: asyncio.Event | None = None
+        self._pending_wake_preroll: bytes = b""
+        self._pending_wake_tail: str = ""
 
         # ── Session resumption ─────────────────────────────────────────
         # The server issues a resumption handle every few seconds and reissues
@@ -417,11 +469,24 @@ class JarvisLive:
         self._briefing_sent    = False          # morning briefing fires once per process
         self._sys_monitor      = SystemMonitor()  # persistent cooldown state
         self._proactive        = ProactiveEngine()
+        self._proactive_sched  = ProactiveScheduler(deliver_fn=self._deliver_proactive_message)
         self._last_user_speech = time.monotonic()  # updated on every user utterance
         self._last_spoke_end   = 0.0               # post-speech speaker-echo guard
+        self._emotion_called_this_turn = False
+        self._tool_fail_streak = 0
         self._session_log: list[str] = []          # conversation turns for end-of-session summary
 
         self._enhanced_live = False  # use stable v1beta and always respond to every user utterance
+        self._settings      = load_settings()
+        self._startup_mode  = "--startup" in sys.argv
+        self._greeting_ts   = 0.0
+        self._greet_done    = False
+        self._commands_since_boot = 0
+        self._companion_shrunk_boot = False
+        self._last_wall_tick = time.time()
+        self._shutting_down = False
+        self._online_event  = threading.Event()
+        self._is_online     = False
 
         _base_dir = Path(__file__).resolve().parent
         _inline_names = {t["name"] for t in TOOL_DECLARATIONS}
@@ -442,23 +507,66 @@ class JarvisLive:
             core_tool_names=_core_names,
             logger=lambda msg: (print(f"[Plugins] {msg}"), self.ui.write_log(f"SYS: {msg}")),
         )
+        self._connect_audio_buf: deque[bytes] = deque(maxlen=160)
+        self._connect_audio_lock = threading.Lock()
+        self._report_loaded_tools(_inline_names)
         self.ui.get_plugins = self._plugin_registry.list_for_ui
         self.ui.get_plugin_settings = self._plugin_registry.settings_schemas  # ⚙ settings tab
         self.ui.request_say = self.plugin_say   # plugins: mid-task speech channel
+        self.ui.on_settings_saved = self._on_settings_saved
+        self.ui.on_forget_mood    = self._on_forget_mood
+        self.ui.on_exit_app       = self._on_exit_app
 
         # ── Wake word ────────────────────────────────────────────────────────
         # _awake gates the mic (see _listen_audio) and the background speakers.
-        # It is True whenever wake word is OFF, so default behaviour is unchanged.
-        self._wake_enabled     = get_wake_word_enabled()
+        _ww_cfg = self._settings.get("wake_word", {})
+        self._wake_enabled     = bool(_ww_cfg.get("enabled", True))
         self._awake            = not self._wake_enabled
         self._wake_detector: WakeWordDetector | None = None
-        self._wake_sleep_timeout = WAKE_SLEEP_TIMEOUT
+        self._wake_sleep_timeout = float(_ww_cfg.get("silence_sleep_seconds", WAKE_SLEEP_TIMEOUT))
         # UI control surface for the Wake Word settings section.
         self.ui.wake_is_ready    = wake_is_ready          # () -> bool
         self.ui.wake_get_state   = self._wake_state       # () -> dict
         self.ui.on_wake_toggle   = self._ui_wake_toggle   # (enable: bool) -> str
         self.ui.on_wake_manual   = self._ui_wake_manual   # () -> toggle awake/asleep
         self.ui.on_wake_install  = self._ui_wake_install  # () -> (ok, msg)
+
+    # ── Startup tool self-check ──────────────────────────────────────────────
+
+    def _report_loaded_tools(self, inline_names: set[str]) -> None:
+        """Log all loaded tools to Neural Feed and log.txt; alert visibly + audibly if 0."""
+        for rec in getattr(self._action_registry, "_all_records", []):
+            if not rec.valid:
+                msg = f"Action rejected: {rec.file} — {rec.error}"
+                self.ui.write_log(f"ERR: {msg}")
+                _write_chinnu_log(msg)
+        for rec in getattr(self._plugin_registry, "_all_records", []):
+            if not rec.valid:
+                msg = f"Plugin rejected: {rec.file} — {rec.error}"
+                self.ui.write_log(f"ERR: {msg}")
+                _write_chinnu_log(msg)
+
+        loaded = (
+            sorted(inline_names)
+            + sorted(self._action_registry.names())
+            + [d["name"] for d in self._plugin_registry.get_tool_declarations()]
+        )
+        if not loaded:
+            warn = "ERR: 0 tools loaded! Check actions/ and plugins/."
+            print(f"[Tools] {warn}")
+            self.ui.write_log(warn)
+            _write_chinnu_log(warn)
+            threading.Thread(
+                target=chinnu_greeter.speak_offline_sapi,
+                args=("tools load avvaledu",),
+                daemon=True,
+            ).start()
+            return
+
+        summary = f"{len(loaded)} tools loaded: {', '.join(loaded)}"
+        print(f"[Tools] {summary}")
+        self.ui.write_log(f"SYS: {summary}")
+        _write_chinnu_log(summary)
 
     # ── Wake word: state machine ─────────────────────────────────────────────
 
@@ -470,17 +578,30 @@ class JarvisLive:
 
     def _ensure_wake_detector(self) -> bool:
         """Load the detector once (model loads on first start). Idempotent."""
+        ww_cfg = self._settings.get("wake_word", {})
         if self._wake_detector is None:
             self._wake_detector = WakeWordDetector(
                 on_detect=self._on_wake_detected,
-                logger=lambda m: (print(f"[Wake] {m}"), self.ui.write_log(f"SYS: {m}")),
+                threshold=float(ww_cfg.get("sensitivity", 0.55)),
+                backend=str(ww_cfg.get("engine", "auto")),
+                pre_roll_seconds=float(ww_cfg.get("pre_roll_seconds", 3.0)),
+                is_speaking_fn=lambda: (
+                    self._is_speaking
+                    or (time.monotonic() - self._last_spoke_end) < 0.8
+                    or bool(self.ui.muted)
+                ),
+                logger=lambda m: (print(f"[Wake] {m}"), self.ui.write_log(f"SYS: {m}"), _write_chinnu_log(m)),
             )
         if not self._wake_detector.ready:
             return self._wake_detector.start()
         return True
 
-    def _on_wake_detected(self) -> None:
-        """Called from the detector thread when 'Hey Jarvis' is heard."""
+    def _on_wake_detected(self, trailing_text: str = "") -> None:
+        """Called from the local wake-detector thread when 'Chinnu' is heard."""
+        if self._wake_detector is not None:
+            self._pending_wake_preroll = self._wake_detector.get_pre_roll()
+            self._wake_detector.clear_pre_roll()
+        self._pending_wake_tail = (trailing_text or "").strip()
         self.wake(reason="wake word")
 
     def wake(self, reason: str = "wake word") -> None:
@@ -488,9 +609,20 @@ class JarvisLive:
             return
         self._awake = True
         self._last_user_speech = time.monotonic()   # start the auto-sleep clock now
+        if not self._pending_wake_tail:
+            play_wake_chime()
+        self.ui.expand_from_companion()
+        self.ui.wake_face()
+        self.ui.set_emotion("listening", 0.8, 2.5)
         if not self.ui.muted:
             self.ui.set_state("LISTENING")
         self.ui.write_log(f"SYS: Awake — {reason}.")
+        _write_chinnu_log(f"Awake ({reason}).")
+        if self._loop and self._wake_event is not None:
+            try:
+                self._loop.call_soon_threadsafe(self._wake_event.set)
+            except Exception:
+                pass
 
     def sleep(self, reason: str = "timeout") -> None:
         if not self._awake:
@@ -498,12 +630,18 @@ class JarvisLive:
         self._awake = False
         self.set_speaking(False)
         self.ui.set_state("SLEEPING")
-        self.ui.write_log(f"SYS: Sleeping — {reason}. Say 'Hey {self._asst_name}' to wake me.")
+        self.ui.write_log(f"SYS: Sleeping — {reason}. Say '{self._asst_name}' to wake me.")
+        _write_chinnu_log(f"Sleeping ({reason}).")
+        if self._loop and self._sleep_event is not None:
+            try:
+                self._loop.call_soon_threadsafe(self._sleep_event.set)
+            except Exception:
+                pass
 
     async def _run_sleep_watch(self) -> None:
         """Auto-sleep after the configured silence window (wake-word mode only)."""
         while True:
-            await asyncio.sleep(5)
+            await asyncio.sleep(2)
             if not self._wake_enabled or not self._awake:
                 continue
             with self._speaking_lock:
@@ -511,7 +649,87 @@ class JarvisLive:
             if speaking:
                 continue
             if (time.monotonic() - self._last_user_speech) > self._wake_sleep_timeout:
-                self.sleep(reason="no speech for 2 minutes")
+                self.sleep(reason=f"no speech for {int(self._wake_sleep_timeout)}s")
+
+    async def _watch_sleep_exit(self) -> None:
+        """Tear down the Gemini Live session as soon as sleep() is triggered."""
+        assert self._sleep_event is not None
+        await self._sleep_event.wait()
+        self._sleep_event.clear()
+        raise _SleepSignal()
+
+    async def _idle_local_wait(self) -> None:
+        """
+        Phase 2 local-only idle loop:
+        NO Gemini Live session open, NO audio sent to cloud.
+        Streams local mic exclusively into WakeWordDetector until wake() triggers.
+        """
+        if self._wake_event is not None:
+            self._wake_event.clear()
+        self._ensure_wake_detector()
+        self.ui.set_state("SLEEPING")
+        _b = self._wake_detector.backend_name if self._wake_detector else "none"
+        self.ui.write_log(f"SYS: Idle (local {_b}) — NO Gemini session open. Say 'Chinnu' to wake.")
+        _write_chinnu_log(f"Entered local idle state (backend={_b}).")
+
+        def _idle_cb(indata, frames, time_info, status):
+            if self.ui.muted or not self._wake_enabled or self._awake:
+                return
+            det = self._wake_detector
+            if det is not None:
+                det.feed(indata)
+            try:
+                self.ui.set_audio_level(_pcm_level(indata) * 0.45)
+            except Exception:
+                pass
+
+        mic_stream = None
+        try:
+            _mic_name = get_input_device()
+            if not _mic_name:
+                _det = audio_devices.list_devices("input")
+                if _det:
+                    _mic_name = _det[0]
+            _mic_dev = audio_devices.resolve(_mic_name, "input")
+            try:
+                mic_stream = sd.InputStream(
+                    samplerate=SEND_SAMPLE_RATE,
+                    channels=CHANNELS,
+                    dtype="int16",
+                    blocksize=CHUNK_SIZE,
+                    device=_mic_dev,
+                    callback=_idle_cb,
+                )
+            except Exception:
+                mic_stream = sd.InputStream(
+                    samplerate=SEND_SAMPLE_RATE,
+                    channels=CHANNELS,
+                    dtype="int16",
+                    blocksize=CHUNK_SIZE,
+                    device=None,
+                    callback=_idle_cb,
+                )
+            mic_stream.start()
+        except Exception as e:
+            self.ui.write_log(f"SYS: Idle mic warning — {e}")
+            mic_stream = None
+
+        try:
+            while self._wake_enabled and not self._awake and not self._shutting_down:
+                if self._wake_event is not None:
+                    try:
+                        await asyncio.wait_for(self._wake_event.wait(), timeout=0.5)
+                    except asyncio.TimeoutError:
+                        pass
+                else:
+                    await asyncio.sleep(0.5)
+        finally:
+            if mic_stream is not None:
+                try:
+                    mic_stream.stop()
+                    mic_stream.close()
+                except Exception:
+                    pass
 
     # ── Wake word: UI callbacks (called from the Qt thread) ──────────────────
 
@@ -523,12 +741,14 @@ class JarvisLive:
                 return "need_download"
             self._wake_enabled = True
             save_wake_word_enabled(True)
+            update_settings({"wake_word": {"enabled": True}})
             self._ensure_wake_detector()
             self.sleep(reason="wake word enabled")
             return "enabled"
         else:
             self._wake_enabled = False
             save_wake_word_enabled(False)
+            update_settings({"wake_word": {"enabled": False}})
             self.wake(reason="wake word disabled")
             return "disabled"
 
@@ -632,15 +852,234 @@ class JarvisLive:
         manual = self._dashboard.get_manual_url()
         return url, key, f"{url}/auto-login?key={key}", manual
 
+    def _is_goodnight_intent(self, text: str) -> bool:
+        low = re.sub(r"\s+", " ", (text or "").strip().lower())
+        if not low:
+            return False
+        return any(p in low for p in (
+            "good night", "goodnight", "padukuntunna", "padukovali",
+            "sleep laptop", "nidra vastundi",
+        ))
+
+    def _handle_goodnight_intent(self) -> None:
+        def _worker():
+            self.ui.set_emotion("sleepy", 1.0, 7.0)
+            msg = "Good night అండీ! మంచిగా నిద్ర పోండి. Confirmation తీసుకుని lock చేస్తున్నాను."
+            self.ui.write_log(f"{self._asst_name}: {msg}")
+            if self.session and self._loop and self._awake:
+                try:
+                    asyncio.run_coroutine_threadsafe(
+                        self.session.send_client_content(
+                            turns={"role": "user", "parts": [{
+                                "text": "User is going to sleep. Wish them a very warm, caring Telugu+English goodnight in one brief sentence."
+                            }]},
+                            turn_complete=True,
+                        ),
+                        self._loop,
+                    )
+                except Exception:
+                    chinnu_greeter.speak_offline_sapi(msg)
+            else:
+                chinnu_greeter.speak_offline_sapi(msg)
+            res = chinnu_greeter.request_goodnight_sleep(self.ui, sleep_mode="lock")
+            self.ui.write_log(f"SYS: {res}")
+            _write_chinnu_log(f"Goodnight flow -> {res}")
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _deliver_greeting(self, is_resume: bool = False, online: bool | None = None) -> None:
+        if not chinnu_greeter.should_greet_now(is_resume=is_resume):
+            self._greet_done = True
+            return
+        if online is None:
+            online = chinnu_greeter.check_internet(timeout=2.0)
+        text, emo = chinnu_greeter.build_greeting(online=online)
+        self.ui.wake_face()
+        self.ui.set_emotion(emo, 0.9, 6.0)
+        self.ui.write_log(f"{self._asst_name}: {text}")
+        _write_chinnu_log(f"Greeting (online={online}, resume={is_resume}): {text}")
+        chinnu_greeter.mark_greeted()
+        self._greeting_ts = time.monotonic()
+        self._greet_done = True
+
+        # If Gemini Live session is open and awake (and user isn't mid-wake-command),
+        # let Gemini speak naturally; otherwise speak locally using offline Windows SAPI.
+        if (
+            self._pending_wake_tail
+            or self._pending_wake_preroll
+            or self._commands_since_boot > 0
+        ):
+            return
+        if online and self.session and self._awake and self._loop:
+            try:
+                prompt = (
+                    f"Say this greeting warmly in natural Telugu+English voice, then wait quietly for the user: {text}"
+                )
+                asyncio.run_coroutine_threadsafe(
+                    self.session.send_client_content(
+                        turns={"role": "user", "parts": [{"text": prompt}]},
+                        turn_complete=True,
+                    ),
+                    self._loop,
+                )
+                return
+            except Exception:
+                pass
+        threading.Thread(
+            target=chinnu_greeter.speak_offline_sapi, args=(text,), daemon=True
+        ).start()
+
+    def _startup_greeting_worker(self) -> None:
+        st_cfg = self._settings.get("startup", {})
+        wait_secs = float(st_cfg.get("wait_internet_seconds", 20))
+        if self._startup_mode or st_cfg.get("fullscreen_on_startup", True):
+            self.ui.show_fullscreen()
+        self.ui.wake_face()
+        online = chinnu_greeter.wait_for_internet(max_seconds=wait_secs)
+        self._is_online = online
+        self._online_event.set()
+        if not online:
+            self.ui.set_state("OFFLINE")
+            self.ui.write_log("NET: Offline after 20s wait — using local SAPI voice and retrying in background.")
+            _write_chinnu_log("Startup offline after wait; using SAPI.")
+        self._deliver_greeting(is_resume=False, online=online)
+
+    async def _run_companion_and_resume_watch(self) -> None:
+        while not self._shutting_down:
+            await asyncio.sleep(3)
+            now_wall = time.time()
+            gap = now_wall - self._last_wall_tick
+            self._last_wall_tick = now_wall
+
+            min_away = float(self._settings.get("greeting", {}).get("min_away_minutes", 30)) * 60.0
+            if gap > min_away and self._greet_done:
+                threading.Thread(
+                    target=self._deliver_greeting, kwargs={"is_resume": True}, daemon=True
+                ).start()
+            elif int(now_wall) % 15 < 3:
+                await asyncio.to_thread(chinnu_greeter.record_activity)
+
+            # Companion auto-shrink: after greeting + 1st command completes OR after 60s idle
+            st_cfg = self._settings.get("startup", {})
+            if st_cfg.get("companion_mode_enabled", True) and not self._companion_shrunk_boot and self._greet_done:
+                idle_limit = float(st_cfg.get("companion_idle_seconds", 60))
+                since_greet = time.monotonic() - self._greeting_ts
+                since_speech = time.monotonic() - self._last_user_speech
+                with self._speaking_lock:
+                    speaking = self._is_speaking
+                first_cmd_done = (self._commands_since_boot >= 1 and not speaking and since_speech >= 6.0)
+                idle_elapsed = (since_greet >= idle_limit and since_speech >= idle_limit and not speaking)
+                if first_cmd_done or idle_elapsed:
+                    self._companion_shrunk_boot = True
+                    self.ui.enter_companion_mode()
+                    self.ui.write_log("SYS: Switched to floating Companion Mode (click face or say Chinnu to expand).")
+                    _write_chinnu_log("Entered floating companion mode.")
+
+    def _on_settings_saved(self, new_cfg: dict) -> None:
+        self._settings = new_cfg
+        ww_cfg = new_cfg.get("wake_word", {})
+        self._wake_sleep_timeout = float(ww_cfg.get("silence_sleep_seconds", WAKE_SLEEP_TIMEOUT))
+        new_ww_en = bool(ww_cfg.get("enabled", True))
+        if new_ww_en != self._wake_enabled:
+            self._ui_wake_toggle(new_ww_en)
+        self.ui.write_log("SYS: Settings saved and applied.")
+        _write_chinnu_log("Settings updated via SettingsOverlay.")
+
+    def _on_forget_mood(self) -> None:
+        msg = forget_all_mood_memory()
+        self.ui.set_emotion("happy", 0.7, 3.0)
+        self.ui.write_log(f"SYS: {msg}")
+        _write_chinnu_log(msg)
+
+    def _is_forget_intent(self, text: str) -> bool:
+        low = re.sub(r"\s+", " ", (text or "").strip().lower())
+        return any(p in low for p in (
+            "forget everything", "forget mood", "forget my mood",
+            "na mood memory marchipo", "mood marchipo", "delete mood memory",
+        ))
+
+    def _deliver_proactive_message(self, msg: ProactiveMessage) -> bool:
+        self.ui.wake_face()
+        self.ui.set_emotion(msg.emotion or "happy", 0.85, 5.5)
+        self.ui.write_log(f"{self._asst_name}: {msg.text}")
+        _write_chinnu_log(f"Proactive ({msg.kind}): {msg.text[:140]}")
+        if self.session and self._awake and self._loop:
+            try:
+                prompt = (
+                    f"[PROACTIVE REMINDER / CHECK-IN — {msg.kind.upper()}] "
+                    f"Say this to the user warmly and naturally in Telugu+English voice: {msg.text}"
+                )
+                asyncio.run_coroutine_threadsafe(
+                    self.session.send_client_content(
+                        turns={"role": "user", "parts": [{"text": prompt}]},
+                        turn_complete=True,
+                    ),
+                    self._loop,
+                )
+                return True
+            except Exception:
+                pass
+        threading.Thread(
+            target=chinnu_greeter.speak_offline_sapi, args=(msg.text,), daemon=True
+        ).start()
+        return True
+
+    async def _run_proactive_scheduler(self) -> None:
+        """Phase 3 lifetime background scheduler (reminders, briefing, wellbeing, mood, evening)."""
+        await asyncio.sleep(5)
+        while not self._shutting_down:
+            try:
+                with self._speaking_lock:
+                    speaking = self._is_speaking
+                await asyncio.to_thread(
+                    self._proactive_sched.tick,
+                    self._greet_done,
+                    speaking,
+                    self._last_user_speech,
+                )
+            except Exception as e:
+                print(f"[ProactiveScheduler] ⚠️ {e}")
+            await asyncio.sleep(15)
+
+    def _on_exit_app(self) -> None:
+        self._shutting_down = True
+        _write_chinnu_log("Application exiting via UI/tray.")
+        _os._exit(0)
+
     def _on_text_command(self, text: str):
-        if not self._loop or not self.session:
+        if not self._loop:
             return
-        # Respect wake-word sleep: a typed command must not be answered while
-        # asleep either (the sleep gate is not just for the mic). Wake first with
-        # "Hey Jarvis" or the WAKE NOW button.
         if self._wake_enabled and not self._awake:
-            self.ui.write_log(f"SYS: I'm asleep — say 'Hey {self._asst_name}' or tap WAKE NOW first.")
+            matched, tail = matches_wake_phrase(text)
+            if matched:
+                self._pending_wake_tail = tail or text
+                self.wake(reason="typed wake")
+                return
+            self.ui.write_log(f"SYS: I'm asleep — say '{self._asst_name}' or tap WAKE NOW first.")
             return
+        if not self.session:
+            self.ui.write_log("SYS: Connecting live session — please wait a second.")
+            return
+        self._commands_since_boot += 1
+        self._last_user_speech = time.monotonic()
+        acknowledge_active_reminders()
+        self.ui.wake_face()
+        self.ui.trigger_micro_expression("question" if "?" in text else "smile")
+        if self._is_forget_intent(text):
+            self._on_forget_mood()
+            return
+        if self._is_goodnight_intent(text):
+            self._handle_goodnight_intent()
+            return
+        record_mood_observation(text)
+        if self._wake_enabled and is_sleep_command(text):
+            self.sleep(reason="user asked to sleep")
+            return
+        if not self._emotion_called_this_turn:
+            try:
+                from core.emotion_detect import apply_fallback_emotion
+                apply_fallback_emotion(text, self.ui)
+            except Exception:
+                pass
         asyncio.run_coroutine_threadsafe(
             self.session.send_client_content(
                 turns={"role": "user", "parts": [{"text": text}]},
@@ -657,9 +1096,12 @@ class JarvisLive:
             self.ui.set_state("SPEAKING")
         else:
             if was_speaking:
-                self._last_spoke_end = time.monotonic()
+                now_m = time.monotonic()
+                self._last_spoke_end = now_m
+                # Reset silence countdown after Chinnu finishes answering
+                self._last_user_speech = max(self._last_user_speech, now_m)
             if not self.ui.muted:
-                self.ui.set_state("LISTENING")
+                self.ui.set_state("LISTENING" if self._awake else "SLEEPING")
 
     def interrupt(self) -> None:
         """Stop JARVIS mid-speech: drain queued audio and open mic immediately."""
@@ -713,12 +1155,22 @@ class JarvisLive:
         mem_str    = format_memory_for_prompt(memory)
         sys_prompt = _load_system_prompt()
 
-        now      = datetime.now()
-        time_str = now.strftime("%A, %B %d, %Y — %I:%M %p")
+        now      = datetime.now().astimezone()
+        tz_name  = now.tzname() or "Local"
+        utc_off  = now.strftime("%z")
+        if len(utc_off) == 5:
+            utc_off = f"UTC{utc_off[:3]}:{utc_off[3:]}"
+        else:
+            utc_off = f"UTC{utc_off}" if utc_off else "UTC"
+        time_str = now.strftime("%A, %B %d, %Y — %I:%M:%S %p")
+        city     = (self._settings.get("city") or "Hyderabad").strip()
         time_ctx = (
             f"[CURRENT DATE & TIME]\n"
-            f"Right now it is: {time_str}\n"
-            f"Use this to calculate exact times for reminders.\n\n"
+            f"Right now it is: {time_str} ({now.strftime('%Y-%m-%d %H:%M:%S')}, "
+            f"Weekday: {now.strftime('%A')}, Timezone: {tz_name} {utc_off})\n"
+            f"Home city: {city}\n"
+            f"Never guess the time or date. For any question about time, date, day, "
+            f"or how long until something, call get_time.\n\n"
         )
 
         # Identity injection — overrides any hardcoded name in prompt.txt
@@ -743,16 +1195,26 @@ class JarvisLive:
             parts.append(mem_str)
         parts.append(sys_prompt)
 
+        all_decls = (
+            TOOL_DECLARATIONS
+            + self._action_registry.get_tool_declarations()
+            + self._plugin_registry.get_tool_declarations()
+        )
+        print(
+            f"[{self._asst_name}] 🛠️ Session tools declared: {len(all_decls)} "
+            f"(wake_mode={self._wake_enabled}, awake={self._awake})"
+        )
+        _write_chinnu_log(
+            f"Session tools declared: {len(all_decls)} "
+            f"(wake_mode={self._wake_enabled}, awake={self._awake})"
+        )
+
         cfg = dict(
             response_modalities=["AUDIO"],
             output_audio_transcription={},
             input_audio_transcription={},
             system_instruction="\n".join(parts),
-            tools=[{"function_declarations": (
-                TOOL_DECLARATIONS
-                + self._action_registry.get_tool_declarations()
-                + self._plugin_registry.get_tool_declarations()
-            )}],
+            tools=[{"function_declarations": all_decls}],
             # Hand back the handle captured from the last session_resumption
             # update. `handle=None` is exactly the old behaviour (ask for
             # handles, start fresh), so the first connect of a run is unchanged.
@@ -796,6 +1258,7 @@ class JarvisLive:
             if key and value:
                 update_memory({category: {key: {"value": value}}})
                 print(f"[Memory] 💾 save_memory: {category}/{key} = {value}")
+            _write_chinnu_log(f"TOOL {name} args={json.dumps(args, ensure_ascii=False)[:200]} -> ok")
             if not self.ui.muted:
                 self.ui.set_state("LISTENING")
             return types.FunctionResponse(
@@ -877,6 +1340,7 @@ class JarvisLive:
 
             elif name == "shutdown_jarvis":
                 self.ui.write_log("SYS: Shutdown requested.")
+                self.ui.set_emotion("sleepy", 0.9, 3.0)
                 result = "Closing Chinnu now."
                 async def _do_shutdown():
                     await self._save_session_summary()
@@ -898,6 +1362,8 @@ class JarvisLive:
                 asyncio.create_task(_do_shutdown())
 
             elif self._action_registry.has(name):
+                if name == "set_emotion":
+                    self._emotion_called_this_turn = True
                 # file_processor: fall back to the currently-uploaded file when none is given
                 if name == "file_processor" and not args.get("file_path") and self.ui.current_file:
                     args["file_path"] = self.ui.current_file
@@ -905,6 +1371,18 @@ class JarvisLive:
                         "response": None, "session_memory": None}
                 r = await loop.run_in_executor(None, lambda: self._action_registry.run(name, args, _ctx))
                 result = r or "Done."
+                # System event face cues (non-blocking)
+                if name != "set_emotion":
+                    res_s = str(result)
+                    if "[CONFIRMATION_PENDING]" in res_s:
+                        self.ui.set_emotion("neutral", 1.0, 4.0)
+                    elif res_s.startswith(("Could not", "Unknown ", "Tool ")):
+                        self._tool_fail_streak += 1
+                        self.ui.set_emotion("sad" if self._tool_fail_streak >= 2 else "confused", 0.85, 3.2)
+                    else:
+                        self._tool_fail_streak = 0
+                        if not self._emotion_called_this_turn:
+                            self.ui.set_emotion("happy", 0.55, 2.2)
                 # web_search: mirror results to the on-screen content panel
                 if (name == "web_search" and r
                         and not r.startswith("No results")
@@ -926,12 +1404,18 @@ class JarvisLive:
 
         except Exception as e:
             result = f"Tool '{name}' failed: {e}"
+            self._tool_fail_streak += 1
+            self.ui.set_emotion("sad" if self._tool_fail_streak >= 2 else "confused", 0.85, 3.5)
             traceback.print_exc()
             self.speak_error(name, e)
 
         if not self.ui.muted:
             self.ui.set_state("LISTENING")
 
+        append_audit_log("tool", name)
+        _args_s = json.dumps(args, ensure_ascii=False, default=str)[:200]
+        _res_s  = str(result).replace("\n", " ")[:240]
+        _write_chinnu_log(f"TOOL {name} args={_args_s} -> {_res_s}")
         print(f"[{self._asst_name}] 📤 {name} → {str(result)[:80]}")
         return types.FunctionResponse(
             id=fc.id, name=name,
@@ -972,9 +1456,9 @@ class JarvisLive:
                 return
             with self._speaking_lock:
                 jarvis_speaking = self._is_speaking
-            echo_tail = (time.monotonic() - self._last_spoke_end) < 0.35
+            echo_tail = (time.monotonic() - self._last_spoke_end) < 0.18
             if not jarvis_speaking and not echo_tail and not self.ui.muted and not self._phone_active:
-                data = indata.tobytes()
+                data = _boost_quiet_pcm(indata)
                 def _enqueue():
                     if self.out_queue.full():
                         try:
@@ -1079,7 +1563,7 @@ class JarvisLive:
                     if getattr(response, "go_away", None) is not None:
                         print(f"[{self._asst_name}] 🔄 Server GoAway received — refreshing session seamlessly")
                         self.ui.write_log("SYS: Refreshing live session…")
-                        self._request_reconnect(keep_context=True)
+                        self.request_reconnect(keep_context=True, reason="session refresh")
                         return
 
                     if response.data:
@@ -1108,6 +1592,8 @@ class JarvisLive:
                             if txt:
                                 in_buf.append(txt)
                                 self._last_user_speech = time.monotonic()
+                                self.ui.wake_face()
+                                self.ui.trigger_micro_expression("question" if "?" in txt else "smile")
 
                         if sc.turn_complete:
                             if self._turn_done_event:
@@ -1123,8 +1609,20 @@ class JarvisLive:
 
                             full_in = " ".join(in_buf).strip()
                             if full_in:
+                                self._commands_since_boot += 1
+                                acknowledge_active_reminders()
+                                record_mood_observation(full_in)
                                 self.ui.write_log(f"You: {full_in}")
                                 self._session_log.append(f"User: {full_in}")
+                                if self._is_forget_intent(full_in):
+                                    self._on_forget_mood()
+                                elif self._is_goodnight_intent(full_in):
+                                    self._handle_goodnight_intent()
+                                elif self._wake_enabled and is_sleep_command(full_in):
+                                    async def _delayed_sleep():
+                                        await asyncio.sleep(1.5)
+                                        self.sleep(reason="user ended session")
+                                    asyncio.create_task(_delayed_sleep())
                                 if self._dashboard:
                                     asyncio.create_task(self._dashboard.broadcast({
                                         "type": "log", "speaker": "user",
@@ -1144,6 +1642,16 @@ class JarvisLive:
                                         "ts": datetime.now().isoformat(),
                                     }))
                             out_buf = []
+
+                            # Fallback emotion classifier when LLM didn't call set_emotion
+                            if not self._emotion_called_this_turn:
+                                try:
+                                    from core.emotion_detect import apply_fallback_emotion
+                                    if not apply_fallback_emotion(full_out, self.ui):
+                                        apply_fallback_emotion(full_in, self.ui)
+                                except Exception:
+                                    pass
+                            self._emotion_called_this_turn = False
 
                             # Vision injection: model finished tool-response turn → now send the image
                             if self._pending_vision and self.session:
@@ -1235,7 +1743,7 @@ class JarvisLive:
                     # After 0.3 s of silence, release the speaking lock so the
                     # mic is unblocked — even if turn_done_event never fires
                     # (can happen with wired earphones or an interrupted turn).
-                    if _silent_ticks >= 3 and self._is_speaking:
+                    if _silent_ticks >= 2 and self._is_speaking:
                         self.set_speaking(False)
                         if self._turn_done_event:
                             self._turn_done_event.clear()
@@ -1589,20 +2097,22 @@ class JarvisLive:
                 )
                 if not text:
                     continue
+                if self._wake_enabled and not self._awake:
+                    self._pending_wake_tail = text
+                    self.wake(reason="remote command")
                 # Wait up to 8s for session to become ready after a wake
                 for _ in range(80):
                     if self.session:
                         break
                     await asyncio.sleep(0.1)
                 if self.session:
-                    # A remote command is deliberate control and the phone user
-                    # has no desktop WAKE button — so it wakes JARVIS if asleep.
-                    if self._wake_enabled and not self._awake:
-                        self.wake(reason="remote command")
-                    await self.session.send_client_content(
-                        turns={"role": "user", "parts": [{"text": text}]},
-                        turn_complete=True,
-                    )
+                    if not self._pending_wake_tail:
+                        await self.session.send_client_content(
+                            turns={"role": "user", "parts": [{"text": text}]},
+                            turn_complete=True,
+                        )
+                    else:
+                        self._pending_wake_tail = ""
                     self.ui.write_log(f"[Web]: {text}")
                 else:
                     print(f"[Dashboard] Dropped command (no session): {text}")
@@ -1617,6 +2127,8 @@ class JarvisLive:
     async def run(self):
         self._loop = asyncio.get_event_loop()
         self._reconnect_event = asyncio.Event()
+        self._wake_event = asyncio.Event()
+        self._sleep_event = asyncio.Event()
 
         # ── Wire the shared core services to the interface ───────────────────
         # The confirmation gate is useless without a way to ask, and a memory
@@ -1650,8 +2162,56 @@ class JarvisLive:
             print(f"[Dashboard] Disabled: {e}")
             self._dashboard = None
 
-        while True:
+        # Phase 1 & 3: startup greeting + resume/companion watcher + proactive scheduler
+        threading.Thread(target=self._startup_greeting_worker, daemon=True).start()
+        asyncio.create_task(self._run_companion_and_resume_watch())
+        asyncio.create_task(self._run_proactive_scheduler())
+
+        while not self._shutting_down:
+            if self._wake_enabled and not self._awake:
+                await self._idle_local_wait()
+                if self._shutting_down:
+                    break
+                if not self._awake:
+                    continue
+
+            _conn_mic = None
             try:
+                with self._connect_audio_lock:
+                    self._connect_audio_buf.clear()
+
+                def _conn_cb(indata, frames, time_info, status):
+                    if self.ui.muted or self._phone_active:
+                        return
+                    data = _boost_quiet_pcm(indata)
+                    if data:
+                        with self._connect_audio_lock:
+                            self._connect_audio_buf.append(data)
+
+                if self._wake_enabled and not self.ui.muted:
+                    try:
+                        _m_name = get_input_device()
+                        if not _m_name:
+                            _det = audio_devices.list_devices("input")
+                            if _det:
+                                _m_name = _det[0]
+                        _m_dev = audio_devices.resolve(_m_name, "input")
+                        try:
+                            _conn_mic = sd.InputStream(
+                                samplerate=SEND_SAMPLE_RATE, channels=CHANNELS,
+                                dtype="int16", blocksize=CHUNK_SIZE,
+                                device=_m_dev, callback=_conn_cb,
+                            )
+                        except Exception:
+                            _conn_mic = sd.InputStream(
+                                samplerate=SEND_SAMPLE_RATE, channels=CHANNELS,
+                                dtype="int16", blocksize=CHUNK_SIZE,
+                                device=None, callback=_conn_cb,
+                            )
+                        _conn_mic.start()
+                    except Exception:
+                        _conn_mic = None
+
                 print(f"[{self._asst_name}] Connecting...")
                 self.ui.set_state("THINKING")
                 _resumed_with = self._resume_handle is not None
@@ -1669,9 +2229,17 @@ class JarvisLive:
                     client.aio.live.connect(model=LIVE_MODEL, config=config) as session,
                     asyncio.TaskGroup() as tg,
                 ):
+                    if _conn_mic is not None:
+                        try:
+                            _conn_mic.stop()
+                            _conn_mic.close()
+                        except Exception:
+                            pass
+                        _conn_mic = None
+
                     self.session          = session
                     self.audio_in_queue   = asyncio.Queue()
-                    self.out_queue        = asyncio.Queue(maxsize=200)
+                    self.out_queue        = asyncio.Queue(maxsize=320)
                     self._turn_done_event = asyncio.Event()
 
                     # Reset transient state that must not carry over from a previous session
@@ -1689,23 +2257,46 @@ class JarvisLive:
                         # is the whole point, and it is invisible otherwise.
                         self.ui.write_log("SYS: Reconnected — conversation restored.")
 
-                    # Wake word: if enabled, come up ASLEEP (mic gated, silent)
-                    # until the user says the wake word or taps wake in the UI.
-                    if self._wake_enabled:
-                        self._ensure_wake_detector()
-                        self._awake = False
-                        self.ui.set_state("SLEEPING")
-                        self.ui.write_log(f"SYS: {self._asst_name} online — sleeping. Say 'Hey Jarvis' to wake me.")
-                    else:
-                        self._awake = True
-                        self.ui.set_state("LISTENING")
-                        self.ui.write_log(f"SYS: {self._asst_name} online.")
+                    self._awake = True
+                    self.ui.set_state("LISTENING")
+                    self.ui.write_log(f"SYS: {self._asst_name} live session connected.")
+
+                    # Replay pre-roll + audio captured during WebSocket connect so zero words are lost
+                    _preroll = self._pending_wake_preroll
+                    self._pending_wake_preroll = b""
+                    if _preroll:
+                        try:
+                            _preroll = _boost_quiet_pcm(np.frombuffer(_preroll, dtype=np.int16))
+                        except Exception:
+                            pass
+                    with self._connect_audio_lock:
+                        _conn_audio = b"".join(self._connect_audio_buf)
+                        self._connect_audio_buf.clear()
+                    _combined_wake_audio = _preroll + _conn_audio
+                    if _combined_wake_audio:
+                        for _off in range(0, len(_combined_wake_audio), 2048):
+                            _chunk = _combined_wake_audio[_off : _off + 2048]
+                            try:
+                                self.out_queue.put_nowait({"data": _chunk, "mime_type": "audio/pcm;rate=16000"})
+                            except asyncio.QueueFull:
+                                break
+                        self._pending_wake_tail = ""
+                    elif self._pending_wake_tail:
+                        _tail_txt = self._pending_wake_tail
+                        self._pending_wake_tail = ""
+                        await self.session.send_client_content(
+                            turns={"role": "user", "parts": [{"text": _tail_txt}]},
+                            turn_complete=True,
+                        )
 
                     if self._dashboard:
                         await self._dashboard.broadcast({"type": "status", "state": "active"})
 
                     self._reconnect_event.clear()  # ignore requests from before this session
+                    if self._sleep_event is not None:
+                        self._sleep_event.clear()
                     tg.create_task(self._watch_reconnect())
+                    tg.create_task(self._watch_sleep_exit())
                     tg.create_task(self._send_realtime())
                     tg.create_task(self._listen_audio())
                     tg.create_task(self._receive_audio())
@@ -1736,6 +2327,12 @@ class JarvisLive:
                 # start shutdown — resulting in "executor after shutdown" errors).
                 # Voluntary reconnect (voice change) — not an error. Rebuild the
                 # session immediately with no backoff and no scary logs.
+                if _is_sleep_signal(e):
+                    print(f"[{self._asst_name}] Returned to local sleep mode.")
+                    self._resume_handle = None
+                    self._conn_backoff = 0
+                    continue
+
                 if _is_reconnect_signal(e):
                     print(f"[{self._asst_name}] Voluntary reconnect requested.")
                     if not _keep_context_of(e):
@@ -1819,6 +2416,8 @@ class JarvisLive:
                 if is_net_err:
                     _conn_backoff = min(getattr(self, "_conn_backoff", 3) * 2, 60)
                     self._conn_backoff = _conn_backoff
+                    self.ui.set_state("OFFLINE")
+                    self.ui.set_emotion("surprised", 0.65, 2.0)
                     self.ui.write_log(
                         f"NET: Connection failed — retrying in {_conn_backoff}s. "
                         "(a VPN may be required)"
@@ -1826,6 +2425,13 @@ class JarvisLive:
                 else:
                     self._conn_backoff = 3
             finally:
+                if _conn_mic is not None:
+                    try:
+                        _conn_mic.stop()
+                        _conn_mic.close()
+                    except Exception:
+                        pass
+                    _conn_mic = None
                 self.session = None
                 # Only save if there was a real conversation (≥3 turns)
                 if len(self._session_log) >= 3:
@@ -1842,7 +2448,18 @@ class JarvisLive:
             await asyncio.sleep(delay)
 
 def main():
+    _guard = SingleInstanceGuard()
+    if not _guard.acquire():
+        SingleInstanceGuard.focus_existing_window()
+        print("[Chinnu] Another instance of C.H.I.N.N.U OS is already running. Exiting.")
+        return
+
+    _startup = "--startup" in sys.argv
     ui = JarvisUI("")
+    _st_cfg = load_settings().get("startup", {})
+    if _startup or _st_cfg.get("fullscreen_on_startup", True):
+        ui.show_fullscreen()
+    ui.wake_face()
 
     def runner():
         ui.wait_for_api_key()
@@ -1851,9 +2468,14 @@ def main():
             asyncio.run(jarvis.run())
         except KeyboardInterrupt:
             print("\n🔴 Shutting down...")
+        finally:
+            _guard.release()
 
     threading.Thread(target=runner, daemon=True).start()
-    ui.root.mainloop()
+    try:
+        ui.root.mainloop()
+    finally:
+        _guard.release()
 
 if __name__ == "__main__":
     main()
